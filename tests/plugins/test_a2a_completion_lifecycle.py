@@ -370,8 +370,9 @@ def test_forwarded_nonblocking_uses_owner_admission(adapter, monkeypatch: pytest
         try:
             result = await asyncio.to_thread(adapter._rpc_message_send, 1, params(returnImmediately=True), "peer", agent)
             task = result["result"]
-            assert task["status"]["state"] == protocol.STATE_WORKING
+            assert task["status"]["state"] in (protocol.STATE_SUBMITTED, protocol.STATE_WORKING)
             await async_wait_until(lambda: bool(entered), timeout=5)
+            assert adapter._rpc_tasks_get(1, {"id": task["id"]}, agent)["result"]["status"]["state"] == protocol.STATE_WORKING
             release.set()
             await async_wait_until(lambda: adapter.tasks.get(task["id"], "dev", "dev")["reply"] == "owner result", timeout=5)
             assert entered[0].startswith("a2a-msg:")

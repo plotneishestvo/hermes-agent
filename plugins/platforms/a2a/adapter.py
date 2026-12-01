@@ -707,7 +707,8 @@ class A2AAdapter(BasePlatformAdapter):
                 asyncio.run_coroutine_threadsafe(
                     self._dispatch_forward(task_id, agent, peer, context_id, framed, input_id, attempt_id), self._loop)
                 return None, {"task_id": task_id, "context_id": context_id, "peer": peer,
-                              "future": fut, "created_iso": rec["created_iso"], "started": rec["created_at"]}
+                              "future": fut, "created_iso": rec["created_iso"], "started": rec["created_at"],
+                              "initial_snapshot": rec}
             try:
                 if not self.tasks.handoff_forward(task_id, attempt_id):
                     return protocol.TaskStore.to_task(fut.result().snapshot), None
@@ -735,7 +736,7 @@ class A2AAdapter(BasePlatformAdapter):
                 return self._end_task(rec, protocol.STATE_FAILED, msg, stored_reply=msg)
             finally:
                 self._pop_pending(task_id, attempt_id)
-        return None, {"task_id": task_id, "context_id": context_id, "peer": peer, "future": fut, "created_iso": rec["created_iso"], "started": time.time()}
+        return None, {"task_id": task_id, "context_id": context_id, "peer": peer, "future": fut, "created_iso": rec["created_iso"], "started": time.time(), "initial_snapshot": rec}
 
     def _forward_to_profile(self, agent: dict, peer: str, context_id: str, framed_text: str,
                              *, input_id: Optional[str] = None) -> tuple[str, str]:
@@ -823,21 +824,26 @@ class A2AAdapter(BasePlatformAdapter):
             except FuturesTimeout:
                 keepalive()
 
+    def _pending_snapshot(self, pending: dict) -> dict:
+        future = pending["future"]
+        if future.done():
+            return future.result().snapshot
+        initial = pending["initial_snapshot"]
+        current = self.tasks.get(initial["task_id"])
+        if (current and current["attempt_id"] == initial["attempt_id"]
+                and current["state"] not in protocol.OBSERVABLE_OUTCOMES):
+            return current
+        return future.result().snapshot if future.done() else initial
+
     def _rpc_message_send(self, req_id: Any, params: dict, peer: str, agent: Optional[dict] = None, v1_response: bool = False) -> dict:
         task, pending = self._prepare_task(params, peer, agent=agent)
         if task is not None and "error" in task:
             return _err(req_id, task["error"]["code"], task["error"]["message"])
         if task is None:
-            if not protocol.return_immediately(params):
-                outcome = self._await_reply(pending)
-            elif pending["future"].done():
-                outcome = pending["future"].result()
-            else:
-                outcome = None
-            if outcome is None:
-                task = protocol.build_task(pending["task_id"], pending["context_id"], protocol.STATE_WORKING)
-            else:
-                task = protocol.TaskStore.to_task(outcome.snapshot)
+            assert pending is not None
+            snapshot = (self._pending_snapshot(pending) if protocol.return_immediately(params)
+                        else self._await_reply(pending).snapshot)
+            task = protocol.TaskStore.to_task(snapshot)
         return _ok(req_id, protocol.send_message_response(task) if v1_response else task)
 
     @staticmethod
@@ -880,10 +886,13 @@ class A2AAdapter(BasePlatformAdapter):
                 self._sse_write(handler, protocol.sse_data(protocol.stream_task(terminal), req_id))
                 return self._emit_terminal(handler, terminal["id"], terminal["contextId"], terminal["status"]["state"],
                                            protocol.extract_text(terminal.get("status", {}).get("message", {}) or {}), req_id=req_id)
+            assert pending is not None
             task_id, context_id = pending["task_id"], pending["context_id"]
             submitted = protocol.build_task(task_id, context_id, protocol.STATE_SUBMITTED, created_at=pending["created_iso"])
             self._sse_write(handler, protocol.sse_data(protocol.stream_task(submitted), req_id))
-            self._sse_write(handler, protocol.sse_data(protocol.status_update(task_id, context_id, protocol.STATE_WORKING), req_id))
+            if ((agent or self._agents[""]).get("local", True)
+                    or self._pending_snapshot(pending)["state"] == protocol.STATE_WORKING):
+                self._sse_write(handler, protocol.sse_data(protocol.status_update(task_id, context_id, protocol.STATE_WORKING), req_id))
             state, reply = self._await_reply(pending, keepalive=self._keepalive(handler))
             self._emit_terminal(handler, task_id, context_id, state, reply, req_id=req_id)
         except (BrokenPipeError, ConnectionResetError):

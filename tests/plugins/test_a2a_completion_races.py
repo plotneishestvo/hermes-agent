@@ -186,6 +186,86 @@ def test_cancel_before_forward_handoff_prevents_transport(adapter, monkeypatch, 
         asyncio.run(adapter.disconnect())
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_queued_forward_initial_observation_matches_get_task(adapter, monkeypatch, stream):
+    agent = {"slug": "dev", "tenant": "dev", "profile": "dev", "local": False}
+    queued = []
+    observations = []
+    forwarded = []
+    output = io.BytesIO()
+    handler = SimpleNamespace(wfile=output, send_response=lambda *a: None,
+                              send_header=lambda *a: None, end_headers=lambda: None)
+
+    def schedule(coro, loop):
+        queued.append(coro)
+
+    async def forward(*args, **kwargs):
+        forwarded.append(True)
+        return "exact result", protocol.STATE_COMPLETED
+
+    def release(pending, keepalive=None):
+        frames = [json.loads(line[6:])["result"] for line in output.getvalue().decode().splitlines()
+                  if line.startswith("data: ")]
+        task = frames[0]["task"]
+        observations.append((task, adapter._rpc_tasks_get(1, {"id": task["id"]}, agent)["result"], frames))
+        asyncio.run(queued.pop())
+        return pending["future"].result()
+
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", schedule)
+    monkeypatch.setattr(adapter, "_forward_to_profile_async", forward)
+    monkeypatch.setattr(adapter, "_await_reply", release)
+    adapter._loop = object()
+    try:
+        if stream:
+            adapter._rpc_message_stream(handler, 1, params(), "peer", agent)
+            task, stored, frames = observations[0]
+            final = adapter._rpc_tasks_get(1, {"id": task["id"]}, agent)["result"]
+            assert final["status"]["state"] == protocol.STATE_COMPLETED
+            assert protocol.extract_text(final["artifacts"][0]) == "exact result"
+        else:
+            task = adapter._rpc_message_send(1, params(returnImmediately=True), "peer", agent)["result"]
+            stored = adapter._rpc_tasks_get(1, {"id": task["id"]}, agent)["result"]
+            frames = []
+            canceled = adapter._rpc_tasks_cancel(1, {"id": task["id"]}, agent)["result"]
+            asyncio.run(queued.pop())
+            assert canceled["status"]["state"] == protocol.STATE_CANCELED
+            assert not forwarded
+        assert task["id"] == stored["id"] and task["contextId"] == stored["contextId"]
+        assert task["status"]["state"] == stored["status"]["state"] == protocol.STATE_SUBMITTED
+        assert all(frame.get("statusUpdate", {}).get("status", {}).get("state") != protocol.STATE_WORKING
+                   for frame in frames)
+    finally:
+        for coro in queued:
+            coro.close()
+        adapter._loop = None
+        asyncio.run(adapter.disconnect())
+
+
+def test_immediate_send_does_not_wait_between_commit_and_observer_notification(adapter, monkeypatch):
+    initial = adapter.tasks.create("t", "c", "peer")
+    future = adapter._add_pending("t", "c")
+    pending = {"task_id": "t", "future": future, "initial_snapshot": initial}
+    notify = future.set_result
+    queued = []
+
+    def reject_wait(*args, **kwargs):
+        pytest.fail("immediate SendMessage waited for observer notification")
+
+    monkeypatch.setattr(future, "set_result", queued.append)
+    monkeypatch.setattr(future, "result", reject_wait)
+    monkeypatch.setattr(adapter, "_prepare_task", lambda *a, **kw: (None, pending))
+    try:
+        assert adapter._resolve_task("t", protocol.STATE_COMPLETED, "committed result")
+        assert queued and not future.done()
+        started = adapter._rpc_message_send(1, params(returnImmediately=True), "peer")["result"]
+        assert started["id"] == "t" and started["contextId"] == "c"
+        assert started["status"]["state"] in (protocol.STATE_SUBMITTED, protocol.STATE_COMPLETED)
+    finally:
+        for outcome in queued:
+            notify(outcome)
+        asyncio.run(adapter.disconnect())
+
+
 @pytest.mark.parametrize("mode", ["async", "sync"])
 def test_cancel_after_forward_handoff_preserves_local_outcome(adapter, monkeypatch, mode):
     agent = {"slug": "dev", "tenant": "dev", "profile": "dev", "local": False}
