@@ -704,12 +704,13 @@ class A2AAdapter(BasePlatformAdapter):
             return protocol.TaskStore.to_task(fut.result().snapshot), None
         if not agent.get("local", True):
             if self._loop is not None:
-                self.tasks.set_state(task_id, protocol.STATE_WORKING)
                 asyncio.run_coroutine_threadsafe(
                     self._dispatch_forward(task_id, agent, peer, context_id, framed, input_id, attempt_id), self._loop)
                 return None, {"task_id": task_id, "context_id": context_id, "peer": peer,
                               "future": fut, "created_iso": rec["created_iso"], "started": rec["created_at"]}
             try:
+                if not self.tasks.handoff_forward(task_id, attempt_id):
+                    return protocol.TaskStore.to_task(fut.result().snapshot), None
                 try:
                     reply, state = self._forward_to_profile(agent, peer, context_id, framed, input_id=input_id or task_id)
                 except Exception:
@@ -769,8 +770,7 @@ class A2AAdapter(BasePlatformAdapter):
                 self._local_lanes.pop(context_id, None)
 
     async def _dispatch_forward(self, task_id, agent, peer, context_id, framed_text, input_id, attempt_id):
-        rec = self.tasks.get(task_id)
-        if not rec or rec["attempt_id"] != attempt_id or rec["state"] in protocol.OBSERVABLE_OUTCOMES:
+        if not self.tasks.handoff_forward(task_id, attempt_id):
             self._pop_pending(task_id, attempt_id)
             return
         try:

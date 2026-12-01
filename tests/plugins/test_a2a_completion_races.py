@@ -149,6 +149,74 @@ def test_cancel_resumed_sync_forward_before_dispatch(adapter, monkeypatch):
         asyncio.run(adapter.disconnect())
 
 
+@pytest.mark.parametrize("mode", ["async", "sync"])
+def test_cancel_before_forward_handoff_prevents_transport(adapter, monkeypatch, mode):
+    agent = {"slug": "dev", "tenant": "dev", "profile": "dev", "local": False}
+    rec = adapter.tasks.create("t", "c", "peer", "dev", "dev")
+    future = adapter._add_pending("t", "c")
+    handoff = adapter.tasks.handoff_forward
+    cancellations = []
+    calls = []
+
+    def cancel_before_handoff(task_id, attempt_id):
+        cancellations.append(adapter._rpc_tasks_cancel(1, {"id": task_id}, agent)["result"])
+        return handoff(task_id, attempt_id)
+
+    async def forward(*args, **kwargs):
+        calls.append(True)
+        return "unexpected", protocol.STATE_COMPLETED
+
+    def forward_sync(*args, **kwargs):
+        calls.append(True)
+        return "unexpected", protocol.STATE_COMPLETED
+
+    monkeypatch.setattr(adapter.tasks, "handoff_forward", cancel_before_handoff)
+    monkeypatch.setattr(adapter, "_forward_to_profile_async", forward)
+    monkeypatch.setattr(adapter, "_forward_to_profile", forward_sync)
+    try:
+        if mode == "async":
+            asyncio.run(adapter._dispatch_forward("t", agent, "peer", "c", "text", "t", "t"))
+        else:
+            result, pending = adapter._dispatch_prepared(rec, {}, "peer", agent, "text", 0, "t", future)
+            assert pending is None and result == cancellations[0]
+        assert cancellations and future.result()[0] == protocol.STATE_CANCELED
+        assert not calls
+        assert not adapter._pending and not adapter._owned_tasks
+    finally:
+        asyncio.run(adapter.disconnect())
+
+
+@pytest.mark.parametrize("mode", ["async", "sync"])
+def test_cancel_after_forward_handoff_preserves_local_outcome(adapter, monkeypatch, mode):
+    agent = {"slug": "dev", "tenant": "dev", "profile": "dev", "local": False}
+    canceled = []
+
+    def forward(*args, **kwargs):
+        task_id = next(iter(adapter._owned_tasks))
+        assert adapter._rpc_tasks_get(1, {"id": task_id}, agent)["result"]["status"]["state"] == protocol.STATE_WORKING
+        canceled.append(adapter._rpc_tasks_cancel(1, {"id": task_id}, agent)["result"])
+        return "late destination result", protocol.STATE_COMPLETED
+
+    async def forward_async(*args, **kwargs):
+        return forward(*args, **kwargs)
+
+    monkeypatch.setattr(adapter, "_forward_to_profile", forward)
+    monkeypatch.setattr(adapter, "_forward_to_profile_async", forward_async)
+
+    async def run():
+        if mode == "async":
+            assert await adapter.connect()
+        try:
+            result = await asyncio.to_thread(adapter._rpc_message_send, 1, params(), "peer", agent)
+            assert canceled and result["result"] == canceled[0]
+            assert adapter._rpc_tasks_get(1, {"id": canceled[0]["id"]}, agent)["result"] == canceled[0]
+            assert await asyncio.to_thread(wait_until, lambda: not adapter._pending and not adapter._owned_tasks, timeout=5)
+        finally:
+            await adapter.disconnect()
+
+    asyncio.run(run())
+
+
 def test_retention_follows_completion_not_creation():
     store = protocol.TaskStore()
     store.create("old-running", "c", "peer")

@@ -134,6 +134,12 @@ Peers resolved from `config.yaml` → `a2a_agents`, or a direct URL.
 
 ## Forwarded-owner link failure limitation
 
+Before sync or async forwarding, the task store updates the current live
+attempt to `WORKING` under the same lock as cancellation. Cancellation first
+prevents transport; cancellation afterward wins the local outcome but does not
+abort destination execution. This handoff is neither a socket write nor an
+acknowledgement of admission by the destination.
+
 Incoming HTTP observation and the adapter-to-profile-owner transport are separate
 links. Disconnect-safe inbound execution does not promise recovery if the latter
 times out or fails. The existing forwarding boundary reports an unverified reply

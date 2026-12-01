@@ -471,6 +471,15 @@ class TaskStore:
         with self._lock:
             return dict(rec) if (rec := self._scoped(task_id, agent_slug, tenant)) else None
 
+    def handoff_forward(self, task_id: str, attempt_id: str) -> bool:
+        """Commit the live attempt to forwarding before the transport starts."""
+        with self._lock:
+            rec = self._tasks.get(task_id)
+            if not rec or rec["attempt_id"] != attempt_id or rec["state"] in OBSERVABLE_OUTCOMES:
+                return False
+            rec.update(state=STATE_WORKING, status_iso=now_iso())
+            return True
+
     def complete(self, task_id: str, state: str, reply: str = "", *, consume_push: bool = False,
                  record_outcome=None, attempt_id=None, expired_only=False) -> Optional[dict]:
         """Store a terminal/interrupted outcome once; cancellation can end an interrupted task."""
