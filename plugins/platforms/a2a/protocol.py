@@ -327,6 +327,17 @@ class Metrics:
 metrics = Metrics()
 
 
+class AttemptOutcome(tuple[str, str]):
+    """Keep the wire fields for an observer even after the store evicts the task."""
+
+    snapshot: dict[str, Any]
+
+    def __new__(cls, snapshot: dict[str, Any]) -> AttemptOutcome:
+        outcome = super().__new__(cls, (snapshot["state"], snapshot["reply"]))
+        outcome.snapshot = {key: snapshot[key] for key in ("task_id", "context_id", "state", "reply", "status_iso")}
+        return outcome
+
+
 class TaskStore:
     """In-memory A2A tasks, kept after completion for tasks/get. Records carry agent slug +
     tenant; readers pass a scope and get not-found outside it (spec authz rule)."""
@@ -344,8 +355,8 @@ class TaskStore:
                 raise ValueError(f"A2A {name} must be positive finite seconds")
             setattr(self, name, seconds)
         self._tasks: OrderedDict[str, dict[str, Any]] = OrderedDict()
-        self._watchers: dict[str, list[Future]] = {}
-        self._continuations: dict[str, dict[str, tuple[dict[str, Any], Future[tuple[str, str]]]]] = {}
+        self._watchers: dict[str, list[Future[AttemptOutcome]]] = {}
+        self._continuations: dict[str, dict[str, tuple[dict[str, Any], Future[AttemptOutcome]]]] = {}
         self._lock = threading.Lock()
 
     @staticmethod
@@ -412,7 +423,7 @@ class TaskStore:
             history = rec.get("history", []) + [text_message(ROLE_AGENT, rec["reply"], rec["context_id"])]
             rec.update(attempt_id=attempt_id, state=STATE_WORKING, reply="", status_iso=now_iso(),
                        attempt_started_at=time.time(), history=history)
-            future: Future[tuple[str, str]] = Future()
+            future: Future[AttemptOutcome] = Future()
             snapshot = dict(rec)
             self._watchers.setdefault(task_id, []).append(future)
             if message_id:
@@ -490,39 +501,39 @@ class TaskStore:
             queued()
         for fut in watchers:
             if not fut.done():
-                fut.set_result((state, reply))
+                fut.set_result(AttemptOutcome(out))
         return out
 
-    def watch(self, task_id: str, agent_slug=None, tenant=None) -> Optional[Future]:
+    def watch(self, task_id: str, agent_slug=None, tenant=None) -> Optional[Future[AttemptOutcome]]:
         observation = self.watch_snapshot(task_id, agent_slug, tenant)
         return observation[1] if observation else None
 
-    def admit_initial(self, task_id: str, admit) -> Future | dict | None:
+    def admit_initial(self, task_id: str, admit) -> Future[AttemptOutcome] | dict | None:
         with self._lock:
             rec = self._scoped(task_id)
             if rec is None:
                 return None
             if rec["state"] in OBSERVABLE_OUTCOMES:
                 return dict(rec)
-            future: Future = Future()
+            future: Future[AttemptOutcome] = Future()
             if not admit(future):
                 return None
             self._watchers.setdefault(task_id, []).append(future)
             return future
 
-    def watch_snapshot(self, task_id: str, agent_slug=None, tenant=None) -> Optional[tuple[dict, Future]]:
+    def watch_snapshot(self, task_id: str, agent_slug=None, tenant=None) -> Optional[tuple[dict, Future[AttemptOutcome]]]:
         with self._lock:
             if not (rec := self._scoped(task_id, agent_slug, tenant)):
                 return None
-            fut: Future = Future()
+            fut: Future[AttemptOutcome] = Future()
             snapshot = dict(rec)
             if rec["state"] not in OBSERVABLE_OUTCOMES:
                 self._watchers.setdefault(task_id, []).append(fut)
         if snapshot["state"] in OBSERVABLE_OUTCOMES:
-            fut.set_result((snapshot["state"], snapshot.get("reply", "")))
+            fut.set_result(AttemptOutcome(snapshot))
         return snapshot, fut
 
-    def unwatch(self, task_id: str, future: Future) -> None:
+    def unwatch(self, task_id: str, future: Future[AttemptOutcome]) -> None:
         with self._lock:
             watchers = self._watchers.get(task_id, [])
             if future in watchers:

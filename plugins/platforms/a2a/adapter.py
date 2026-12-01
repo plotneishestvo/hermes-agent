@@ -320,7 +320,7 @@ class A2AAdapter(BasePlatformAdapter):
         self._turns, self._rate_limiter = protocol.TurnTracker(), protocol.RateLimiter()
         # Pending reply futures: task_id -> (context_id, Future). _pending_order keeps per-context
         # FIFO so adapter.send() — which only knows the context — resolves the oldest task.
-        self._pending: dict[str, tuple[str, Future]] = {}
+        self._pending: dict[str, tuple[str, Future[protocol.AttemptOutcome]]] = {}
         self._pending_order: dict[str, deque[str]] = {}
         self._owned_tasks: set[str] = set()
         # Admission ids this process already forwarded; a resend of one is a retry, not a new turn.
@@ -543,7 +543,7 @@ class A2AAdapter(BasePlatformAdapter):
             logger.debug("A2A: tool registry unavailable for Agent Card", exc_info=True)
         return protocol.skills_from_toolsets(configured or [])
 
-    def _add_pending(self, task_id: str, context_id: str, generation=None) -> Future | dict | None:
+    def _add_pending(self, task_id: str, context_id: str, generation=None) -> Future[protocol.AttemptOutcome] | dict | None:
         def admit(fut):
             if (self._admission_closed or (generation is not None and generation != self._generation)
                     or not self._completion_io.reserve(task_id)):
@@ -699,10 +699,9 @@ class A2AAdapter(BasePlatformAdapter):
             return self._end_task(rec, protocol.STATE_FAILED, "Agent unavailable or completion recording capacity exhausted.")
         if isinstance(fut, dict):
             return protocol.TaskStore.to_task(fut), None
-        if future is None and fut.done():
+        if fut.done():
             self._pop_pending(task_id, attempt_id)
-            state, reply = fut.result()
-            return protocol.build_task(task_id, context_id, state, reply, created_at=rec["created_iso"]), None
+            return protocol.TaskStore.to_task(fut.result().snapshot), None
         if not agent.get("local", True):
             if self._loop is not None:
                 self.tasks.set_state(task_id, protocol.STATE_WORKING)
@@ -717,8 +716,7 @@ class A2AAdapter(BasePlatformAdapter):
                     logger.exception("A2A: forwarded dispatch unverified")
                     reply, state = "[profile reply unverified; accepted work was not cancelled]", protocol.STATE_FAILED
                 self._resolve_task(task_id, state, reply, attempt_id=attempt_id)
-                state, reply = fut.result()
-                return protocol.build_task(task_id, context_id, state, reply, created_at=rec["created_iso"]), None
+                return protocol.TaskStore.to_task(fut.result().snapshot), None
             finally:
                 self._pop_pending(task_id, attempt_id)
         if self._loop is None or self._message_handler is None:
@@ -818,7 +816,7 @@ class A2AAdapter(BasePlatformAdapter):
         if rec.get("push_url"):
             self._send_push_notification(rec["task_id"], rec["context_id"], rec["reply"], rec["state"], rec["push_url"])
 
-    def _await_reply(self, pending: dict, keepalive=None) -> tuple[str, str]:
+    def _await_reply(self, pending: dict, keepalive=None) -> protocol.AttemptOutcome:
         while True:
             try:
                 return pending["future"].result(timeout=_SSE_KEEPALIVE if keepalive else None)
@@ -831,12 +829,15 @@ class A2AAdapter(BasePlatformAdapter):
             return _err(req_id, task["error"]["code"], task["error"]["message"])
         if task is None:
             if not protocol.return_immediately(params):
-                state, reply = self._await_reply(pending)
+                outcome = self._await_reply(pending)
             elif pending["future"].done():
-                state, reply = pending["future"].result()
+                outcome = pending["future"].result()
             else:
-                state, reply = protocol.STATE_WORKING, ""
-            task = protocol.build_task(pending["task_id"], pending["context_id"], state, reply)
+                outcome = None
+            if outcome is None:
+                task = protocol.build_task(pending["task_id"], pending["context_id"], protocol.STATE_WORKING)
+            else:
+                task = protocol.TaskStore.to_task(outcome.snapshot)
         return _ok(req_id, protocol.send_message_response(task) if v1_response else task)
 
     @staticmethod

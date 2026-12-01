@@ -57,7 +57,7 @@ def prepare_continuation(adapter, params: dict[str, object], peer: str,
 
 def _admit(adapter, task_id: str, context_id: str | None,
            scope: tuple[str, str], generation: int, message_id: str
-           ) -> tuple[dict[str, Any] | None, Future[tuple[str, str]] | None, int | None, bool]:
+           ) -> tuple[dict[str, Any] | None, Future[protocol.AttemptOutcome] | None, int | None, bool]:
     with adapter._pending_lock:
         if adapter._admission_closed or adapter._generation != generation:
             return None, None, protocol.ERR_UNSUPPORTED_OPERATION, False
@@ -66,7 +66,7 @@ def _admit(adapter, task_id: str, context_id: str | None,
         if error or retry:
             return rec, future, error, retry
         rec = cast(dict[str, Any], rec)
-        future = cast(Future[tuple[str, str]], future)
+        future = cast(Future[protocol.AttemptOutcome], future)
         attempt_id = rec["attempt_id"]
         previous = adapter._pending_attempts.get(task_id)
         adapter._attempt_tasks.pop(previous, None)
